@@ -1,4 +1,4 @@
-﻿using DiscordGarçom.Containers.Core;
+using DiscordGarçom.Containers.Core;
 using DiscordGarçom.Containers.Core.Modules;
 using DSharpPlus;
 using DSharpPlus.Commands;
@@ -9,7 +9,6 @@ using Lavalink4NET.Clients;
 using Lavalink4NET.Extensions;
 using Lavalink4NET.InactivityTracking.Extensions;
 using Lavalink4NET.InactivityTracking.Trackers.Idle;
-using Lavalink4NET.InactivityTracking.Trackers.Users;
 using Lavalink4NET.Integrations.Lavasrc;
 using Lavalink4NET.Players;
 using Lavalink4NET.Protocol.Payloads.Events;
@@ -23,12 +22,13 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using System.Text;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace DiscordGarçom.GarcModules;
 
-public class Jukebox(IPersistance persistance, IConfigPersistance configPersistance) : BaseModule<JukeboxConfig, JukeboxData>(persistance, configPersistance)
+public class Jukebox(IPersistance persistance, IConfigPersistance configPersistance, IScheduler scheduler) : BaseModule<JukeboxConfig, JukeboxData>(persistance, configPersistance)
 {
     public override string Name => "Jukebox";
     protected override bool ThrowExceptionOnMissingConfig => true;
@@ -37,6 +37,10 @@ public class Jukebox(IPersistance persistance, IConfigPersistance configPersista
     protected override JukeboxData InitializeData() => new();
 
     IAudioService audioService;
+    private readonly IScheduler scheduler = scheduler;
+    private readonly SemaphoreSlim disconnectLock = new(1, 1);
+    private readonly object scheduleLock = new();
+    private (Guid RequestId, JukeboxPlayer Player, ulong ChannelId)? pendingDisconnect;
     List<TrackSearchMode> searchModes = [];    
     
 
@@ -55,7 +59,27 @@ public class Jukebox(IPersistance persistance, IConfigPersistance configPersista
         };
 
 
-    public override Task ConfigureEventHandlers(EventHandlingBuilder ehb) => Task.CompletedTask;
+    public override Task ConfigureEventHandlers(EventHandlingBuilder ehb)
+    {
+        // O Lavalink informa o estado de voz do próprio bot. O Discord informa também as mudanças dos ouvintes.
+        ehb.HandleVoiceStateUpdated((_, args) =>
+        {
+            if (args.GuildId != serverContext?.BindedDiscordServer?.Id || args.Before?.ChannelId == args.After?.ChannelId)
+                return Task.CompletedTask;
+
+            if (!TryGetPlayer(out var player) || player.VoiceState.VoiceChannelId is not ulong channelId)
+                return Task.CompletedTask;
+
+            if (args.Before?.ChannelId == channelId || args.After?.ChannelId == channelId)
+            {
+                player.CheckVoiceChannel();
+            }
+
+            return Task.CompletedTask;
+        });
+
+        return Task.CompletedTask;
+    }
 
     public override List<Type> GetStaticCommands() => [];
     public override IEnumerable<CommandBuilder> GetDynamicCommands()
@@ -121,17 +145,13 @@ public class Jukebox(IPersistance persistance, IConfigPersistance configPersista
             c.Passphrase = config.LavalinkKeyword;            
         });
 
-        // /*
+        // A saída por ausência de ouvintes é controlada pelo player, independentemente da reprodução.
+        services.ConfigureInactivityTracking(c => c.UseDefaultTrackers = false);
+        services.AddInactivityTracker<IdleInactivityTracker>();
         services.Configure<IdleInactivityTrackerOptions>(c =>
         {
             c.Timeout = TimeSpan.FromMinutes(config.JukeboxDisconnectOnInactiveMinutes);
         });
-
-        services.Configure<UsersInactivityTrackerOptions>(c =>
-        {
-            c.Timeout = TimeSpan.FromMinutes(config.JukeboxDisconnectOnAlone);
-        });        
-        // /*
 
         return;
     }
@@ -149,6 +169,104 @@ public class Jukebox(IPersistance persistance, IConfigPersistance configPersista
 
     public override Task Start() => Task.CompletedTask;
 
+
+    /// <summary>Agenda a saída pelo CoreScheduler ou invalida a espera quando há ouvintes.</summary>
+    /// <param name="player">Player que recebeu a atualização de voz.</param>
+    /// <param name="emptyChannelId">Canal sem humanos, ou null para invalidar o agendamento.</param>
+    internal void ScheduleDisconnect(JukeboxPlayer player, ulong? emptyChannelId)
+    {
+        lock (scheduleLock)
+        {
+            if (pendingDisconnect is { } pending && pending.Player == player && pending.ChannelId == emptyChannelId)
+                return;
+
+            if (!emptyChannelId.HasValue)
+            {
+                if (pendingDisconnect?.Player == player)
+                    pendingDisconnect = null;
+
+                return;
+            }
+
+            // Só o identificador é persistido. Uma sessão anterior não terá uma solicitação correspondente.
+            Guid requestId = Guid.NewGuid();
+            ulong callbackId = BitConverter.ToUInt64(requestId.ToByteArray());
+            DateTimeOffset execution = DateTimeOffset.Now.AddMinutes(config.TimeToLeave);
+            if (scheduler.ScheduleCallback(DisconnectPlayer, [requestId], callbackId, execution))
+                pendingDisconnect = (requestId, player, emptyChannelId.Value);
+        }
+    }
+
+    /// <summary>Desconecta o player se a solicitação ainda corresponde à sessão e ao canal sem ouvintes.</summary>
+    /// <param name="requestId">Identificador do agendamento.</param>
+    /// <returns>Uma tarefa concluída após a desconexão ou quando a solicitação perdeu a validade.</returns>
+    public Task DisconnectPlayer(Guid requestId) => DisconnectActivePlayer(requestId, null);
+
+    /// <summary>Serializa a saída automática e a saída solicitada pelo comando Stop.</summary>
+    /// <param name="requestId">Identificador do agendamento automático.</param>
+    /// <param name="manualPlayer">Player selecionado pelo comando Stop, se houver.</param>
+    /// <returns>Uma tarefa concluída após verificar e liberar o player.</returns>
+    private async Task DisconnectActivePlayer(Guid requestId, JukeboxPlayer manualPlayer)
+    {
+        await disconnectLock.WaitAsync();
+        try
+        {
+            JukeboxPlayer player;
+            lock (scheduleLock)
+            {
+                if (manualPlayer == null && pendingDisconnect?.RequestId != requestId)
+                    return;
+
+                var pending = pendingDisconnect;
+                if (manualPlayer == null || pending?.Player == manualPlayer)
+                    pendingDisconnect = null;
+
+                if (!TryGetPlayer(out player) || player.State == PlayerState.Destroyed || player.VoiceState.VoiceChannelId == null)
+                    return;
+
+                if (manualPlayer == null)
+                {
+                    var (_, scheduledPlayer, channelId) = pending.Value;
+                    if (scheduledPlayer != player || player.VoiceState.VoiceChannelId != channelId || !IsAlone(channelId))
+                        return;
+                }
+                else if (manualPlayer != player)
+                    return;
+            }
+
+            await player.DisconnectAsync();
+            await player.DisposeAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+            // O Lavalink já encerrou a sessão durante a desconexão.
+        }
+        finally
+        {
+            disconnectLock.Release();
+        }
+    }
+
+    /// <summary>Verifica se o canal ainda existe e contém apenas bots.</summary>
+    /// <param name="channelId">ID do canal de voz do player.</param>
+    /// <returns>True quando não há ouvintes humanos no canal.</returns>
+    internal bool IsAlone(ulong channelId)
+    {
+        return serverContext?.BindedDiscordServer != null
+            && serverContext.BindedDiscordServer.Channels.TryGetValue(channelId, out var channel)
+            && channel.Users.All(user => user.IsBot);
+    }
+
+
+    /// <summary>Consulta o player registrado no Lavalink sem criar uma nova sessão.</summary>
+    /// <param name="player">Player do servidor vinculado, se encontrado.</param>
+    /// <returns>True quando há um player registrado.</returns>
+    private bool TryGetPlayer(out JukeboxPlayer player)
+    {
+        player = null;
+        return audioService != null && serverContext?.BindedDiscordServer != null
+            && audioService.Players.TryGetPlayer(serverContext.BindedDiscordServer.Id, out player);
+    }
 
     private void ConfigureLavalinkSearchSources()
     {
@@ -689,8 +807,7 @@ public class Jukebox(IPersistance persistance, IConfigPersistance configPersista
             if (player == null)
                 return;
 
-            await player.DisconnectAsync();
-            await player.DisposeAsync();
+            await DisconnectActivePlayer(Guid.Empty, player);
             await ctx.RespondAsync("Jukebox desconectada");
         }
         catch (Exception e)
@@ -1385,11 +1502,25 @@ public class JukeboxPlayer(IPlayerProperties<JukeboxPlayer, JukeboxPlayerConfig>
         _ = Task.Run(() => bindedModule.CallTrackStuck(track, threshold), CancellationToken.None);
     }
 
-    protected override ValueTask NotifyVoiceStateUpdatedAsync(VoiceState voiceState, CancellationToken cancellationToken = default)
+    /// <summary>Reavalia a espera quando o bot entra, sai ou muda de canal.</summary>
+    /// <param name="voiceState">Novo estado de voz do bot.</param>
+    /// <param name="cancellationToken">Cancelamento da atualização do Lavalink.</param>
+    /// <returns>Uma tarefa concluída após atualizar o estado e a espera.</returns>
+    protected override async ValueTask NotifyVoiceStateUpdatedAsync(VoiceState voiceState, CancellationToken cancellationToken = default)
     {
-        return base.NotifyVoiceStateUpdatedAsync(voiceState, cancellationToken);        
-    }    
+        await base.NotifyVoiceStateUpdatedAsync(voiceState, cancellationToken);
+        CheckVoiceChannel();
+    }
 
+    /// <summary>Verifica a presença de ouvintes após mudanças de voz do bot ou dos usuários.</summary>
+    internal void CheckVoiceChannel()
+    {
+        ulong? channelId = VoiceState.VoiceChannelId;
+        if (State == PlayerState.Destroyed || !channelId.HasValue || !bindedModule.IsAlone(channelId.Value))
+            channelId = null;
+
+        bindedModule.ScheduleDisconnect(this, channelId);
+    }
 }
 
 public record JukeboxPlayerConfig : LavalinkPlayerOptions
@@ -1412,7 +1543,15 @@ public class JukeboxConfig
     public string JukeboxEmbedColorHex { get; set; } = "#F55305";
     public int JukeboxSimplifiedQueueMessageMaxTracks { get; set; } = 10;
     public int JukeboxDisconnectOnInactiveMinutes { get; set; } = 10;
-    public int JukeboxDisconnectOnAlone { get; set; } = 5;
+    public int TimeToLeave { get; set; } = 5;
+
+    // Aceita a configuração anterior ao carregar arquivos existentes.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? JukeboxDisconnectOnAlone
+    {
+        get => null;
+        set => TimeToLeave = value ?? TimeToLeave;
+    }
 }
 
 public class JukeboxData

@@ -1,4 +1,4 @@
-﻿using DiscordGarçom.Containers.Core.Modules;
+using DiscordGarçom.Containers.Core.Modules;
 using DiscordGarçom.Containers.IO;
 using DiscordGarçom.Garc_Modules;
 using DiscordGarçom.GarcModules;
@@ -22,7 +22,7 @@ public static class Init
 
         Party garcPartyModule = new(fileSystem, fileSystem, channelManager, scheduler);
         Utility garcUtilityModule = new(fileSystem, fileSystem);
-        Jukebox garcJukeboxModule = new(fileSystem, fileSystem);
+        Jukebox garcJukeboxModule = new(fileSystem, fileSystem, scheduler);
 
         SimpleContainer garcKittsShell = new(persistance: fileSystem, 
             modules: [garcKFrasesModule, scheduler, backuper, channelManager, garcPartyModule, garcUtilityModule, garcJukeboxModule], LinkedServerID: 832773492738490448);        
