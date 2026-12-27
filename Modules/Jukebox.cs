@@ -83,7 +83,7 @@ public class Jukebox(IPersistance persistance, IConfigPersistance configPersista
         var recentQueue = CommandBuilder.From(RecentQueue).WithParent(jukebox);
 
         jukebox.WithSubcommands([play, playNow, playNext, join, stop, skip, pause, seek, jump10, jumpless10
-            , restart, queue, queueNext, queueRemove, queueClear, queueSkipTo, shuffle]);
+            , restart, queue, queueNext, queueRemove, queueClear, queueSkipTo, shuffle, recentQueue]);
 
         return [jukebox];
     }
